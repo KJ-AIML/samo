@@ -15,5 +15,5 @@ pub use cleanup::{
 };
 pub use identity::inspect_node_identity;
 pub use process::{inspect_process_identity, is_process_running, terminate_verified_process};
-pub use scanner::scan_directory;
+pub use scanner::{LiveDisk, scan_directory, volume_space};
 pub use telemetry::SystemCollector;

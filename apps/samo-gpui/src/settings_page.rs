@@ -4,6 +4,7 @@
 //! This is one of the two files allowed to make a `UserAction` (R12, the `network` gate): only in what a click
 //! runs. Shown at launch (`SAMO_START_PAGE=settings`), it uses the store's cache and never goes online.
 
+use crate::agents::{self, AgentFolder};
 use crate::appearance::{Appearance, Mode, Style};
 use crate::components::*;
 use crate::shell::{Head, Page};
@@ -11,13 +12,53 @@ use crate::store_view::{Here, SAMO_VERSION, Segment, update_count};
 use crate::theme::*;
 use crate::{Frame, NavSection, SamoWorkspaceApp};
 use gpui::{
-    Context, Div, FontWeight, IntoElement, ParentElement, SharedString, Stateful, Styled, div,
-    prelude::*, px,
+    ClipboardItem, Context, Div, FontWeight, IntoElement, ParentElement, SharedString, Stateful,
+    Styled, div, prelude::*, px,
 };
 use samo_domain::store::{SamoRelease, newer, this_platform};
 use samo_extensions::net::UserAction;
 use samo_extensions::update::can_update;
 use samo_extensions::worker::{SamoUpdate, StoreJob, StoreView};
+
+/// What Settings → Agents shows.
+pub struct AgentsUi {
+    on: bool,
+    /// What was last copied, so its button says so.
+    copied: Option<Copied>,
+    note: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Copied {
+    Command,
+    Json,
+}
+
+impl AgentsUi {
+    pub fn load() -> Self {
+        Self {
+            on: AgentFolder::here().is_some_and(|folder| folder.is_on()),
+            copied: None,
+            note: None,
+        }
+    }
+}
+
+/// On Windows, brings the program agents start up to this Samo, off the UI thread. Nothing to do on the Mac, or
+/// while access is off.
+pub fn refresh_agent_copy() {
+    if !cfg!(windows) {
+        return;
+    }
+    std::thread::spawn(|| {
+        if let (Some(folder), Ok(samo)) = (AgentFolder::here(), std::env::current_exe())
+            && folder.is_on()
+        {
+            // One that can't be replaced now is tried again at the next launch.
+            let _ = agents::refresh_copy(&folder, &samo, SAMO_VERSION);
+        }
+    });
+}
 
 /// Where Samo's releases are, for when it can't update itself.
 pub const RELEASES_URL: &str = "https://github.com/KJ-AIML/samo/releases";
@@ -108,7 +149,7 @@ pub fn update_words(
 
 /// Samo on Windows updates with its installer, which comes later (#10). The page says so, with no button that would
 /// do nothing, and nothing is checked or fetched (ADR-006 R28). Appearance works everywhere, so it is still here.
-fn updates_come_later(appearance: Div) -> Page {
+fn updates_come_later(appearance: Div, agents: Div) -> Page {
     Page {
         head: Head {
             icon: "gear",
@@ -122,6 +163,7 @@ fn updates_come_later(appearance: Div) -> Page {
             .flex_col()
             .gap(px(S6))
             .child(appearance)
+            .child(agents)
             .child(group("Updates").child(setting_row(
                 div()
                     .font(body(FontWeight::NORMAL))
@@ -461,10 +503,111 @@ impl SamoWorkspaceApp {
         }
     }
 
+    /// Lets agents read Samo, or stops it. On, they get what Samo has measured since it opened; off, what was kept
+    /// for them is deleted.
+    fn let_agents_read(&mut self, on: bool, cx: &mut Context<Self>) {
+        let done = match AgentFolder::here() {
+            Some(folder) if on => folder.turn_on(),
+            Some(folder) => folder.turn_off(),
+            None => Err(std::io::Error::other("its own folder wasn't found")),
+        };
+        self.agents_ui = AgentsUi {
+            note: done
+                .err()
+                .map(|e| format!("Samo couldn't change that: {e}.")),
+            ..AgentsUi::load()
+        };
+        if self.agents_ui.on {
+            refresh_agent_copy();
+            let hub = self.hub.clone();
+            std::thread::spawn(move || {
+                let scans = hub.shared.lock().map(|g| g.cache.clone());
+                if let (Ok(scans), Some(folder)) = (scans, AgentFolder::here()) {
+                    for view in scans {
+                        let _ = folder.keep(&view.snap);
+                    }
+                }
+            });
+        }
+        cx.notify();
+    }
+
+    /// Whether agents may read Samo, and how to connect one.
+    fn agents_section(&self, cx: &mut Context<Self>) -> Div {
+        let ui = &self.agents_ui;
+        let on = ui.on;
+        let block = group("Agents").child(setting_row(
+            labelled(
+                "Let agents read Samo",
+                "They can ask what to clear and how this computer is doing. They see names of files, projects and \
+                 apps, and can't delete anything.",
+            ),
+            face_switch("agents-read", on)
+                .on_click(cx.listener(move |this, _, _, cx| this.let_agents_read(!on, cx))),
+        ));
+        let block = match (AgentFolder::here(), std::env::current_exe()) {
+            (Some(_), Ok(samo)) if on && agents::wont_stay(&samo) => block.child(setting_row(
+                labelled(
+                    "Connect an agent",
+                    "Move Samo to Applications and open it from there first, so agents can find it.",
+                ),
+                div(),
+            )),
+            (Some(folder), Ok(samo)) if on => {
+                let program = agents::program(&folder, &samo);
+                let copy = |what: Copied, label: &str, text: String| {
+                    let (label, icon) = if ui.copied == Some(what) {
+                        ("Copied", Some("check"))
+                    } else {
+                        (label, None)
+                    };
+                    let id = match what {
+                        Copied::Command => "agents-copy-command",
+                        Copied::Json => "agents-copy-json",
+                    };
+                    button(id, label.to_string(), icon, Variant::Default, true).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                            this.agents_ui.copied = Some(what);
+                            cx.notify();
+                        }),
+                    )
+                };
+                block.child(setting_row(
+                    labelled(
+                        "Connect an agent",
+                        "Run the command once in a terminal for Claude Code. Other agents take the JSON in their \
+                         MCP settings.",
+                    ),
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(S2))
+                        .child(copy(
+                            Copied::Command,
+                            "Copy command",
+                            agents::claude_command(&program),
+                        ))
+                        .child(copy(
+                            Copied::Json,
+                            "Copy JSON",
+                            agents::json_config(&program),
+                        )),
+                ))
+            }
+            _ => block,
+        };
+        match &ui.note {
+            Some(note) => block.child(error_line(note)),
+            None => block,
+        }
+    }
+
     pub(crate) fn render_settings(&mut self, frame: &Frame, cx: &mut Context<Self>) -> Page {
         let appearance = self.appearance_section(cx);
+        let agents = self.agents_section(cx);
         if !samo_extensions::SAMO_UPDATES_ON_THIS_OS {
-            return updates_come_later(appearance);
+            return updates_come_later(appearance, agents);
         }
         let view: &StoreView = &frame.store;
         let exe = std::env::current_exe().ok();
@@ -492,7 +635,12 @@ impl SamoWorkspaceApp {
             .filter(|w| !w.trim().is_empty());
         let updates = update_count(view.catalog.as_deref(), &frame.ext, Here::now());
 
-        let body = div().flex().flex_col().gap(px(S6)).child(appearance);
+        let body = div()
+            .flex()
+            .flex_col()
+            .gap(px(S6))
+            .child(appearance)
+            .child(agents);
         #[cfg(windows)]
         let body = body.child(group("This PC").child(self.install_card(cx)));
         let body = body

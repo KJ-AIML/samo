@@ -4,6 +4,7 @@
 //! suggested, a repository Samo can't read gets no suggestions, and the common words need more than their name.
 //! The rules are pure; the scanner of each OS hands in the disk through `ProjectDisk`.
 
+use crate::cleanup::validate_trash_target;
 use crate::disk::{RawDiskEntry, RawEntryKind};
 use crate::git_index::tracked_artifact_dirs;
 use crate::paths::is_absolute_path;
@@ -234,6 +235,59 @@ fn is_ignored(disk: &impl ProjectDisk, repo: &Repo, folder: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// The repositories read so far, by their folder.
+type Repos<'a> = BTreeMap<&'a str, Option<Repo>>;
+
+/// Whether the repository around `path`, if any, holds nothing of it, and for a common word says to leave it out.
+fn git_allows<'a>(
+    disk: &impl ProjectDisk,
+    repos: &mut Repos<'a>,
+    path: &'a str,
+    name: &str,
+    identity: FileNodeIdentity,
+) -> bool {
+    let above = || std::iter::successors(parent_of(path), |dir| parent_of(dir));
+    for dir in above() {
+        repos.entry(dir).or_insert_with(|| load_repo(disk, dir));
+    }
+    match above().find_map(|dir| repos.get(dir).and_then(Option::as_ref)) {
+        None => !is_common_word(name),
+        Some(repo) => {
+            repo.tracked
+                .as_ref()
+                .is_some_and(|t| !t.contains(&(identity.device_id, identity.inode)))
+                && (!is_common_word(name) || is_ignored(disk, repo, path))
+        }
+    }
+}
+
+/// Which of the folders a scan suggested may still be suggested now, one answer each. A scan is a moment: since
+/// then a folder may have gone, another may have its name, or git may have been given a file in it. What needs a
+/// walk of the whole folder (a repository deep inside) is as the scan found it.
+pub fn still_suggested(disk: &impl ProjectDisk, folders: &[(&str, FileNodeIdentity)]) -> Vec<bool> {
+    let mut repos = Repos::new();
+    folders
+        .iter()
+        .map(|&(path, scanned)| {
+            let (Some(name), Some(parent)) = (path.rsplit('/').next(), parent_of(path)) else {
+                return false;
+            };
+            let has_any = |dir: &str, names: &[&str]| {
+                names.iter().any(|n| disk.identity(&join(dir, n)).is_some())
+            };
+            let sure = match name {
+                "target" => has_any(parent, &BESIDE_TARGET) || has_any(path, &INSIDE_TARGET),
+                "venv" => has_any(path, &INSIDE_VENV),
+                _ if is_common_word(name) => has_any(parent, &BESIDE_DIST_OR_BUILD),
+                _ => is_artifact_dir_name(name),
+            };
+            sure && validate_trash_target(path, scanned, disk.identity(path)).is_ok()
+                && disk.identity(&join(path, ".git")).is_none()
+                && git_allows(disk, &mut repos, path, name, scanned)
+        })
+        .collect()
+}
+
 /// The folders to suggest: the outermost ones, inside a project (`in_project`), that pass every rule above.
 pub(crate) fn find_artifact_dirs(
     entries: &[RawDiskEntry],
@@ -263,7 +317,7 @@ pub(crate) fn find_artifact_dirs(
     let has_any =
         |dir: &str, names: &[&str]| names.iter().any(|n| signs.contains(join(dir, n).as_str()));
 
-    let mut repos: BTreeMap<&str, Option<Repo>> = BTreeMap::new();
+    let mut repos = Repos::new();
     let mut found: BTreeSet<String> = BTreeSet::new();
     // In path order a folder comes before what is inside it.
     for (path, (name, identity)) in candidates {
@@ -290,19 +344,7 @@ pub(crate) fn find_artifact_dirs(
             continue;
         }
 
-        for dir in above() {
-            repos.entry(dir).or_insert_with(|| load_repo(disk, dir));
-        }
-        let repo = above().find_map(|dir| repos.get(dir).and_then(Option::as_ref));
-        let safe = match repo {
-            None => !is_common_word(name),
-            Some(repo) => {
-                repo.tracked
-                    .as_ref()
-                    .is_some_and(|t| !t.contains(&(identity.device_id, identity.inode)))
-                    && (!is_common_word(name) || is_ignored(disk, repo, path))
-            }
-        };
+        let safe = git_allows(disk, &mut repos, path, name, identity);
         if safe {
             found.insert(path.to_string());
         }
@@ -410,6 +452,47 @@ pub(crate) mod tests {
             disk.suggested(),
             ["/p/src/build/x/node_modules", "/p/web/node_modules"]
         );
+    }
+
+    /// What a scan suggested is suggested no more once git, the sign beside it or the folder itself has changed.
+    #[test]
+    fn a_suggestion_holds_only_while_what_made_it_safe_does() {
+        let p = if cfg!(windows) { "C:/w/p" } else { "/w/p" };
+        let at = |rest: &str| join(p, rest);
+        let disk = |tracked: &[&str], ignore: &str, sign: &str| {
+            FakeDisk::default()
+                .repo(p, tracked)
+                .file(&at(sign), "")
+                .file(&at(".gitignore"), ignore)
+                .file(&at("package.json"), "")
+                .file(&at("dist/a.js"), "")
+                .file(&at("node_modules/k.js"), "")
+                .file(&at("target/a.o"), "")
+        };
+        let folders = [at("dist"), at("node_modules"), at("target")];
+        let ask = |disk: &FakeDisk| {
+            let asked: Vec<_> = folders
+                .iter()
+                .filter_map(|f| Some((f.as_str(), disk.identity(f)?)))
+                .collect();
+            still_suggested(disk, &asked)
+        };
+        let good = disk(&[], "dist\n", "Cargo.toml");
+        assert_eq!(good.suggested(), folders);
+        assert_eq!(ask(&good), [true, true, true]);
+        let kept = disk(&["node_modules/k.js"], "dist\n", "Cargo.toml");
+        assert_eq!(ask(&kept), [true, false, true]);
+        assert_eq!(ask(&disk(&[], "", "Cargo.toml")), [false, true, true]);
+        assert_eq!(ask(&disk(&[], "dist\n", "Cargo.txt")), [true, true, false]);
+
+        let nested = disk(&[], "dist\n", "Cargo.toml").file(&at("node_modules/.git"), "gitdir: x");
+        assert_eq!(ask(&nested), [true, false, true]);
+        let other = FileNodeIdentity {
+            device_id: 1,
+            inode: 999,
+        };
+        let asked = [(folders[2].as_str(), other), ("target", other), (p, other)];
+        assert_eq!(still_suggested(&good, &asked), [false, false, false]);
     }
 
     #[test]
