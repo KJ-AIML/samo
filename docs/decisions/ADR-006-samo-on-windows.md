@@ -135,8 +135,9 @@ These continue R1–R24.
   - **The Recycle Bin** goes through the `trash` crate, on a thread of its own.
   - **What Windows would delete for good is refused before anything moves.**
     - Cleanup runs only on a fixed NTFS volume that Samo can see, and only where its Recycle Bin is on (`NukeOnDelete`)
-      and holds the item (`MaxCapacity`). Samo reads both from the volume's own settings.
-    - An item too big for the bin is offered its own room before the click: the dialog says the item's size, what
+      and holds the item beside what is already in it (`MaxCapacity`). Samo reads both from the volume's own settings,
+      and each bin item's size from the record Windows keeps of it (`$I…`).
+    - An item the bin has no room for is offered its own room before the click: the dialog says the item's size, what
       the bin already holds, and the limit Samo would set (their sum plus 5% headroom, at least 64 MB). It is
       never less than the limit now, or Windows' own when none is set (10% of the first 40 GB, 5% of the rest;
       0.6.4), since a lower limit would push out what the bin holds. Only after
