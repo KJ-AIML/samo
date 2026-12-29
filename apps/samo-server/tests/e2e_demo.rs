@@ -13,26 +13,43 @@ async fn http_json_request(
     path: &str,
     body: Option<Value>,
 ) -> (u16, Value) {
+    let (status, raw) = http_request(addr, addr, "", method, path, body).await;
+    let json_part = raw.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("{}");
+    (
+        status,
+        serde_json::from_str(json_part).unwrap_or(Value::Null),
+    )
+}
+
+/// Sends to `addr` as a browser asked for `host` would, with `extra` header lines, and gives the whole answer.
+async fn http_request(
+    addr: &str,
+    host: &str,
+    extra: &str,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+) -> (u16, String) {
     let body_str = body
         .map(|v| serde_json::to_string(&v).unwrap_or_default())
         .unwrap_or_default();
     let req = if body_str.is_empty() {
-        format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
+        format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\n{extra}Connection: close\r\n\r\n")
     } else {
         format!(
-            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            "{method} {path} HTTP/1.1\r\nHost: {host}\r\n{extra}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             body_str.len(),
             body_str
         )
     };
 
     let Ok(mut stream) = tokio::net::TcpStream::connect(addr).await else {
-        return (500, Value::Null);
+        return (500, String::new());
     };
     let _ = stream.write_all(req.as_bytes()).await;
     let mut buf = Vec::new();
     let _ = stream.read_to_end(&mut buf).await;
-    let raw = String::from_utf8_lossy(&buf);
+    let raw = String::from_utf8_lossy(&buf).into_owned();
 
     let status = raw
         .lines()
@@ -41,9 +58,7 @@ async fn http_json_request(
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or(500);
 
-    let json_part = raw.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("{}");
-    let parsed: Value = serde_json::from_str(json_part).unwrap_or(Value::Null);
-    (status, parsed)
+    (status, raw)
 }
 
 #[tokio::test]
@@ -232,4 +247,50 @@ async fn phase2_end_to_end_demo_flow() {
         theme_val.get("theme").and_then(Value::as_str),
         Some("green")
     );
+}
+
+/// A website open in the browser can send requests here; none may be answered, and nothing may be moved.
+#[tokio::test]
+async fn a_website_cannot_use_the_console() -> Result<(), String> {
+    let err = |e: std::io::Error| e.to_string();
+    let test_db = TestDb::new().await.map_err(|e| format!("{e:?}"))?;
+    let trash = tempfile::tempdir().map_err(err)?;
+    let state = initialize_server_state(
+        test_db.pool.clone(),
+        trash.path().to_path_buf(),
+        "/".to_string(),
+        None,
+    )
+    .await
+    .map_err(|e| e.message)?;
+    let listener = TcpListener::bind("127.0.0.1:0").await.map_err(err)?;
+    let addr = listener.local_addr().map_err(err)?.to_string();
+    tokio::spawn(async move { axum::serve(listener, build_router(state)).await });
+
+    let own = format!("Origin: http://{addr}\r\n");
+    let evil = "Origin: https://evil.example\r\n";
+    let rebound = "evil.example:7420";
+    let theme = || Some(serde_json::json!({ "theme": "amber" }));
+    for (method, path) in [
+        ("POST", "/api/disk/scan"),
+        ("POST", "/api/disk/trash"),
+        ("POST", "/api/process/terminate"),
+        ("POST", "/api/settings"),
+        ("POST", "/api/command"),
+        ("GET", "/api/disk/latest"),
+        ("OPTIONS", "/api/disk/trash"),
+    ] {
+        for (host, extra) in [(addr.as_str(), evil), (rebound, "")] {
+            let (status, raw) = http_request(&addr, host, extra, method, path, theme()).await;
+            assert_eq!(status, 403, "{method} {path} for {host} {extra}");
+            assert!(
+                !raw.to_lowercase().contains("access-control-allow"),
+                "{raw}"
+            );
+        }
+    }
+    let (status, raw) = http_request(&addr, &addr, &own, "POST", "/api/settings", theme()).await;
+    assert_eq!(status, 200, "{raw}");
+    assert!(raw.contains("frame-ancestors 'none'"), "{raw}");
+    Ok(())
 }

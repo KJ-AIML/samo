@@ -1,3 +1,4 @@
+use crate::artifacts::{ProjectDisk, find_artifact_dirs};
 use crate::packing::{PackInput, pack_circles};
 use samo_blueprint::{MAX_SCAN_THREADS, MAX_TOP_FILES, MAX_TOP_FOLDERS, ScanConfig};
 use samo_primitives::{
@@ -44,27 +45,6 @@ pub fn detect_project_marker(file_name: &str) -> Option<&'static str> {
         ".git" => Some("Git Repository"),
         _ => None,
     }
-}
-
-pub fn is_artifact_dir_name(dir_name: &str) -> bool {
-    matches!(
-        dir_name,
-        "target"
-            | "node_modules"
-            | ".venv"
-            | "venv"
-            | ".next"
-            | "dist"
-            | "build"
-            | ".cache"
-            | ".turbo"
-            | ".parcel-cache"
-            | "Pods"
-            | "DerivedData"
-            | "__pycache__"
-            | ".pytest_cache"
-            | ".gradle"
-    )
 }
 
 pub fn classify_file_path(path: &str, is_app_bundle: bool) -> FileCategory {
@@ -213,6 +193,7 @@ pub fn aggregate_scan_entries(
     unreadable_paths: u64,
     entries: &[RawDiskEntry],
     raw_config: ScanConfig,
+    disk: &impl ProjectDisk,
 ) -> ScanSnapshot {
     let config = validate_scan_config(raw_config);
 
@@ -239,6 +220,11 @@ pub fn aggregate_scan_entries(
             outermost_projects.insert(proj_path.clone(), kind.clone());
         }
     }
+
+    // The folders to suggest clearing. Outermost projects never nest, so one found inside a project is only its.
+    let artifact_dirs = find_artifact_dirs(entries, disk, |path| {
+        enclosing(path).any(|ancestor| outermost_projects.contains_key(ancestor))
+    });
 
     // 2. Sum category totals, top-level folders, and largest files
     let mut cat_bytes: BTreeMap<FileCategory, (u64, u64)> = BTreeMap::new();
@@ -303,25 +289,11 @@ pub fn aggregate_scan_entries(
                     && let Some((tot, art_map)) = project_totals.get_mut(proj_root)
                 {
                     *tot = tot.saturating_add(bytes);
-                    let prefix = format!("{}/", proj_root.trim_end_matches('/'));
-                    if let Some(rel) = entry.path.strip_prefix(&prefix) {
-                        // Find if any path segment inside the project is an artifact dir
-                        let mut accum_rel = String::new();
-                        for seg in rel.split('/') {
-                            if accum_rel.is_empty() {
-                                accum_rel.push_str(seg);
-                            } else {
-                                accum_rel.push('/');
-                                accum_rel.push_str(seg);
-                            }
-                            if is_artifact_dir_name(seg) {
-                                let art_full =
-                                    format!("{}/{}", proj_root.trim_end_matches('/'), accum_rel);
-                                let art_slot = art_map.entry(art_full).or_insert(0);
-                                *art_slot = art_slot.saturating_add(bytes);
-                                break;
-                            }
-                        }
+                    if let Some(dir) =
+                        enclosing(&entry.path).find(|ancestor| artifact_dirs.contains(*ancestor))
+                    {
+                        let slot = art_map.entry(dir.to_string()).or_insert(0);
+                        *slot = slot.saturating_add(bytes);
                     }
                 }
             }
@@ -506,6 +478,7 @@ pub fn aggregate_scan_entries(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::artifacts::tests::FakeDisk;
 
     #[test]
     fn developer_files_are_classified_not_left_as_other() {
@@ -566,6 +539,7 @@ mod tests {
     #[test]
     fn outermost_project_absorbs_workspace_and_app_bundles_are_atomic() {
         let entries = vec![
+            file("/Users/kj/work/monorepo/Cargo.toml", 0, 9),
             RawDiskEntry {
                 path: "/Users/kj/work/monorepo".to_string(),
                 name: "monorepo".to_string(),
@@ -652,6 +626,7 @@ mod tests {
             0,
             &entries,
             ScanConfig::default(),
+            &FakeDisk::default(),
         );
 
         // Only 1 outermost project (monorepo), not duplicated for subcrate
@@ -724,6 +699,7 @@ mod tests {
             dir("C:/Users/kj/dev/app", 2, Some("Rust (Cargo)")),
             dir("C:/Users/kj/dev/app/target", 3, None),
             file("C:/Users/kj/dev/app/target/debug/app.exe", 4, 8_000_000),
+            file("C:/Users/kj/dev/app/Cargo.toml", 6, 0),
             file("C:/Users/kj/dev/app/src/main.rs", 5, 50_000),
         ];
 
@@ -739,6 +715,7 @@ mod tests {
             0,
             &entries,
             ScanConfig::default(),
+            &FakeDisk::default(),
         );
 
         assert!(snap.largest_folders.iter().any(|f| f.path == "C:/Users"));
@@ -795,6 +772,7 @@ mod tests {
             0,
             entries,
             ScanConfig::default(),
+            &FakeDisk::default(),
         );
         let mut totals: Vec<(String, u64)> = snap
             .projects

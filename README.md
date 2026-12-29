@@ -22,7 +22,7 @@ A native macOS and Windows instrument for both questions, built in Rust with GPU
 ## What it is
 
 Samo measures a folder, shows you where the space went, and finds the build output you forgot about —
-`target`, `node_modules`, `.venv`, `.next`, `dist` — while keeping an eye on CPU, memory, network, disk and heat.
+`target`, `node_modules`, `.venv`, `.next`, an ignored `dist` — never a folder with files git keeps, while keeping an eye on CPU, memory, network, disk and heat.
 It's a real native app for **macOS** and **Windows**: drawn on the GPU by [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui) (the
 framework behind Zed), no Electron, no web view, about 4 % of one core when idle.
 
