@@ -17,7 +17,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
 
 #[derive(Clone)]
@@ -92,7 +91,9 @@ pub fn build_router(state: AppState) -> Router {
         api_router
     };
 
-    router.layer(CorsLayer::permissive()).with_state(state)
+    router
+        .layer(axum::middleware::from_fn(crate::guard::only_its_own_page))
+        .with_state(state)
 }
 
 fn error_response(err: SamoError) -> (StatusCode, Json<Value>) {

@@ -32,7 +32,7 @@ pub struct BinRaise {
     pub used_bytes: Option<u64>,
     /// The limit Windows shows now, in MB; `None` when this drive has no explicit setting yet.
     pub current_mb: Option<u32>,
-    /// The limit to set, in MB: this item, what the bin holds, and a little room.
+    /// The limit to set, in MB: this item, what the bin holds, and a little room; never less than the limit now.
     pub needed_mb: u32,
     /// "Don't move files to the Recycle Bin" is on for this drive (`NukeOnDelete`).
     pub turned_off: bool,
@@ -113,8 +113,7 @@ struct BinFacts {
     guid: Option<String>,
     /// The mount point in the one shape (`C:/`), for telling which bin items are on this volume.
     mount: Option<String>,
-    /// The volume's size: Windows gives a bin with no explicit setting 5% of it, so that is the safe floor when the
-    /// bin can't be listed.
+    /// The volume's size, which a bin with no explicit setting takes its limit from.
     volume_bytes: u64,
 }
 
@@ -187,6 +186,18 @@ fn needed_capacity_mb(item_bytes: u64, used_bytes: u64) -> u32 {
     u32::try_from(mb.saturating_add(headroom).max(1)).unwrap_or(u32::MAX)
 }
 
+/// The limit the bin has now, in MB: the one set in its Properties or, when none is, Windows' own: 10% of the
+/// volume's first 40 GB and 5% of the rest. Setting less would push what the bin holds out for good.
+fn current_limit_mb(facts: &BinFacts) -> u32 {
+    const MB: u64 = 1024 * 1024;
+    const FIRST: u64 = 40 * 1024 * MB;
+    facts.max_capacity_mb.unwrap_or_else(|| {
+        let first = facts.volume_bytes.min(FIRST);
+        let rest = facts.volume_bytes.saturating_sub(first);
+        u32::try_from((first / 10 + rest / 20).div_ceil(MB)).unwrap_or(u32::MAX)
+    })
+}
+
 /// The plan for a drive Samo can change. `used_bytes` is `None` when the bin couldn't be listed; the capacity is
 /// then sized as if it were full, so raising it never pushes an item that is already there out for good.
 fn plan_from(facts: &BinFacts, bytes: u64, used_bytes: Option<u64>) -> RecyclePlan {
@@ -200,17 +211,13 @@ fn plan_from(facts: &BinFacts, bytes: u64, used_bytes: Option<u64>) -> RecyclePl
     {
         return RecyclePlan::Fits;
     }
-    let used = used_bytes.unwrap_or_else(|| {
-        let explicit = u64::from(facts.max_capacity_mb.unwrap_or(0)).saturating_mul(1024 * 1024);
-        // With no explicit limit, Windows gives the bin 5% of the volume, so that is the most it could hold.
-        let default = facts.volume_bytes.saturating_mul(5) / 100;
-        explicit.max(default)
-    });
+    let limit_mb = current_limit_mb(facts);
+    let used = used_bytes.unwrap_or_else(|| u64::from(limit_mb).saturating_mul(1024 * 1024));
     RecyclePlan::Raise(BinRaise {
         item_bytes: bytes,
         used_bytes,
         current_mb: facts.max_capacity_mb,
-        needed_mb: needed_capacity_mb(bytes, used),
+        needed_mb: needed_capacity_mb(bytes, used).max(limit_mb),
         turned_off,
     })
 }
@@ -392,13 +399,14 @@ pub fn make_room(target_path: &Path, needed_mb: u32) -> SamoResult<()> {
     if let Some(why) = refused_reason(&facts) {
         return Err(SamoError::new(ErrorCode::ProtectedPathDenied, why));
     }
+    // The limit may have changed since the dialog opened; never lower it.
+    let needed_mb = needed_mb.max(current_limit_mb(&facts)).max(1);
     let Some(guid) = facts.guid else {
         return Err(SamoError::new(
             ErrorCode::InternalError,
             "Samo can't read this drive's Recycle Bin settings".to_string(),
         ));
     };
-    let needed_mb = needed_mb.max(1);
     let key_path =
         format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\{guid}");
     let key = windows_registry::CURRENT_USER
@@ -765,10 +773,12 @@ mod tests {
             return Err(format!("expected a raise, got {plan:?}"));
         };
         assert!(raise.turned_off);
+        assert_eq!(raise.needed_mb, 21_029, "turning it on never shrinks it");
 
         let unset = BinFacts {
             nuke_on_delete: None,
             max_capacity_mb: None,
+            volume_bytes: 1024 * 1024 * 1024 * 1024,
             ..ok.clone()
         };
         let plan = plan_from(&unset, 1024, Some(0));
@@ -777,6 +787,14 @@ mod tests {
         };
         assert_eq!(raise.current_mb, None);
         assert!(!raise.turned_off);
+        // Windows' own limit for 1 TB: 10% of 40 GB and 5% of the other 984 GB.
+        assert_eq!(raise.needed_mb, 4_096 + 50_381);
+
+        // A bigger item still raises it past the limit.
+        let RecyclePlan::Raise(raise) = plan_from(&off, 30 * 1024 * 1024 * 1024, Some(0)) else {
+            return Err("expected a raise".to_string());
+        };
+        assert_eq!(raise.needed_mb, 30 * 1024 + 1_536);
         Ok(())
     }
 

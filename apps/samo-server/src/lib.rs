@@ -1,3 +1,4 @@
+mod guard;
 pub mod http;
 
 // ADR-006: the platform crate of the OS this is built for, with the same functions on each.

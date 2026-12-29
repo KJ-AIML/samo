@@ -3,8 +3,8 @@
 use crate::identity::inspect_node_identity;
 use samo_blueprint::ScanConfig;
 use samo_domain::{
-    RawDiskEntry, RawEntryKind, aggregate_scan_entries, detect_project_marker, normalize_path,
-    validate_scan_config,
+    FileRead, ProjectDisk, RawDiskEntry, RawEntryKind, aggregate_scan_entries,
+    detect_project_marker, normalize_path, validate_scan_config,
 };
 use samo_primitives::{ErrorCode, FileNodeIdentity, SamoError, SamoResult, ScanSnapshot};
 use std::collections::HashSet;
@@ -61,6 +61,23 @@ fn volume_stats(root: &str) -> (String, u64, u64, u64) {
     match best {
         Some((_, label, total, free)) => (label, total, total.saturating_sub(free), free),
         None => (root.get(..2).unwrap_or(root).to_string(), 0, 0, 0),
+    }
+}
+
+/// The disk the suggestion rules look at (`samo_domain::artifacts`).
+struct LiveDisk;
+
+impl ProjectDisk for LiveDisk {
+    fn read(&self, path: &str) -> FileRead {
+        match fs::read(path) {
+            Ok(bytes) => FileRead::Bytes(bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => FileRead::Missing,
+            Err(_) => FileRead::Failed,
+        }
+    }
+
+    fn identity(&self, path: &str) -> Option<FileNodeIdentity> {
+        inspect_node_identity(Path::new(path))
     }
 }
 
@@ -188,6 +205,7 @@ pub fn scan_directory(
         unreadable_paths,
         &entries,
         config,
+        &LiveDisk,
     ))
 }
 
@@ -255,6 +273,86 @@ mod tests {
         for path in paths {
             assert!(!path.contains('\\') && !path.contains("~1"), "{path}");
         }
+        Ok(())
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> Result<(), String> {
+        let out = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(["-c", "commit.gpgsign=false", "-c", "core.hooksPath="])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .map_err(|e| e.to_string())?;
+        out.status
+            .success()
+            .then_some(())
+            .ok_or_else(|| format!("{args:?}: {}", String::from_utf8_lossy(&out.stderr)))
+    }
+
+    fn write(path: PathBuf) -> Result<(), String> {
+        let dir = path.parent().ok_or("no parent")?;
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        fs::write(path, vec![b'x'; 8_192]).map_err(|e| e.to_string())
+    }
+
+    /// The folders a scan of `root` suggests, from `root`.
+    fn suggested(root: &Path) -> Result<Vec<String>, String> {
+        let snap = scan_directory("scn_g".to_string(), root, ScanConfig::default())
+            .map_err(|e| e.message)?;
+        let mut found: Vec<String> = snap
+            .projects
+            .iter()
+            .flat_map(|p| &p.artifacts)
+            .map(|a| {
+                let rel = a.path.strip_prefix(&snap.root_path).unwrap_or(&a.path);
+                rel.trim_start_matches('/').to_string()
+            })
+            .collect();
+        found.sort();
+        Ok(found)
+    }
+
+    /// The suggestions against indexes written by git itself, in each of its formats.
+    #[test]
+    fn folders_git_keeps_files_in_are_not_suggested() -> Result<(), String> {
+        let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let root = &tmp.path().join("root");
+        let repo = &root.join("app");
+        for file in [
+            "package.json",
+            "src/build/plan.ts",
+            "src/package.json",
+            "web/node_modules/own/i.js",
+            "dist/out.js",
+            "node_modules/k/i.js",
+        ] {
+            write(repo.join(file))?;
+        }
+        fs::write(repo.join(".gitignore"), "/dist\n/node_modules\n").map_err(|e| e.to_string())?;
+        git(repo, &["init", "-q"])?;
+        git(repo, &["add", "."])?;
+        git(repo, &["commit", "-qm", "one"])?;
+        let clear = ["app/dist", "app/node_modules"];
+        for version in ["2", "3", "4"] {
+            git(repo, &["update-index", "--index-version", version])?;
+            assert_eq!(suggested(root)?, clear, "index version {version}");
+        }
+
+        // Only `src` scanned: the repository above it still counts.
+        assert!(suggested(&repo.join("src"))?.is_empty());
+
+        // A worktree, whose `.git` is a file.
+        git(repo, &["worktree", "add", "-q", "../tree"])?;
+        write(root.join("tree/node_modules/k/i.js"))?;
+        assert_eq!(
+            suggested(root)?,
+            ["app/dist", "app/node_modules", "tree/node_modules"]
+        );
+
+        // A split index keeps its names elsewhere, so nothing in that repository is suggested.
+        git(repo, &["update-index", "--split-index"])?;
+        assert_eq!(suggested(root)?, ["tree/node_modules"]);
         Ok(())
     }
 }

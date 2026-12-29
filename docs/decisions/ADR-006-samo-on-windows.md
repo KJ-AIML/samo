@@ -137,7 +137,9 @@ These continue R1–R24.
     - Cleanup runs only on a fixed NTFS volume that Samo can see, and only where its Recycle Bin is on (`NukeOnDelete`)
       and holds the item (`MaxCapacity`). Samo reads both from the volume's own settings.
     - An item too big for the bin is offered its own room before the click: the dialog says the item's size, what
-      the bin already holds, and the limit Samo would set (their sum plus 5% headroom, at least 64 MB). Only after
+      the bin already holds, and the limit Samo would set (their sum plus 5% headroom, at least 64 MB). It is
+      never less than the limit now, or Windows' own when none is set (10% of the first 40 GB, 5% of the rest;
+      0.6.4), since a lower limit would push out what the bin holds. Only after
       the user agrees does Samo write `MaxCapacity`, and turn `NukeOnDelete` off if it was on. Undo still works, and
       nothing already in the bin is pushed out for good.
     - Anything Samo can't tell is a no: other file systems (FAT has no stable file index, ReFS no unique 64-bit
