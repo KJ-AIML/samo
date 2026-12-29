@@ -17,10 +17,10 @@ use samo_testkit::store::{FakeStore, listing_for};
 use std::fs;
 use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use swift_common::{
-    Fallible, SLOT, build_helper, has_section, io, page, processes, stage_ext, version_at_least,
-    wait,
+    Fallible, SLOT, build_helper, has_section, io, page, processes, stage_ext, turn_off,
+    version_at_least, wait,
 };
 
 const KEPT: &str = "9F2B5C66-0D3A-4C8E-9C4B-1A2B3C4D5E6F";
@@ -161,16 +161,7 @@ fn clips_phase1_demo() -> Fallible<()> {
     assert_eq!(processes(&root, "clips"), 2);
 
     // 5. Off leaves nothing running; uninstall deletes the history (R23).
-    host.set_on(SLOT, false);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while processes(&root, "clips") > 0 && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(100));
-    }
-    assert_eq!(
-        processes(&root, "clips"),
-        0,
-        "turning Clips off leaves nothing running"
-    );
+    turn_off(&host, &root, "clips")?;
     host.uninstall("clips", false)
         .map_err(|e| format!("{e:?}"))?;
     assert!(!data.exists(), "uninstall deletes the history");

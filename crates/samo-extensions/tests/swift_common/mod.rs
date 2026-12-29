@@ -150,6 +150,30 @@ pub fn processes(root: &ExtRoot, id: &str) -> usize {
         .unwrap_or(0)
 }
 
+/// Turns the extension off and waits until nothing of it runs. Once its processes have ended, Samo runs the helper
+/// once more to clean up (`off`), so a count of 0 alone can come too early: the clean-up's line in the history says
+/// that was the last of it.
+pub fn turn_off(host: &Host, root: &ExtRoot, id: &str) -> Fallible<()> {
+    host.set_on(SLOT, false);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let history = fs::read_to_string(root.history_file()).unwrap_or_default();
+        let cleaned_up = history.lines().any(|line| {
+            line.contains(r#""event":"off""#) && line.contains(&format!(r#""id":"{id}""#))
+        });
+        let running = processes(root, id);
+        if cleaned_up && running == 0 {
+            return Ok(());
+        }
+        if Instant::now() > deadline {
+            return Err(format!(
+                "turning {id} off should leave nothing running: {running} still run, cleaned up: {cleaned_up}"
+            ));
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// Whether `version` is `at_least` or later (the demos check the version that brought what they test, so later
 /// versions still pass).
 pub fn version_at_least(version: &str, at_least: (u32, u32, u32)) -> bool {
