@@ -20,8 +20,8 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 use swift_common::{
-    Fallible, SLOT, build_shots, chosen, has_section, io, page, shots_processes, stage,
-    version_at_least, wait,
+    Fallible, SLOT, build_shots, chosen, has_section, io, page, stage, turn_off, version_at_least,
+    wait,
 };
 
 /// The pids of the processes running the installed helper.
@@ -197,16 +197,7 @@ fn shots_phase2_demo() -> Fallible<()> {
     );
 
     // 4. Off: the editor closes with Shots, nothing is left running, the shot stays where it was saved.
-    host.set_on(SLOT, false);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while shots_processes(&root) > 0 && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(100));
-    }
-    assert_eq!(
-        shots_processes(&root),
-        0,
-        "turning Shots off leaves nothing running"
-    );
+    turn_off(&host, &root, "shots")?;
     assert!(shot.exists());
     assert!(!data.join("drag").exists());
     host.shutdown_all();

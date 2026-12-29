@@ -15,10 +15,9 @@ use samo_testkit::store::{FakeStore, listing_for};
 use std::fs;
 use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use swift_common::{
-    Fallible, SLOT, build_shots, has_section, io, page, shots_processes, stage, version_at_least,
-    wait,
+    Fallible, SLOT, build_shots, has_section, io, page, stage, turn_off, version_at_least, wait,
 };
 
 #[test]
@@ -87,16 +86,7 @@ fn shots_phase4_demo() -> Fallible<()> {
         host.snapshot().get(SLOT).map(|e| e.status.clone()),
         Some(Status::Running)
     );
-    host.set_on(SLOT, false);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while shots_processes(&root) > 0 && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(100));
-    }
-    assert_eq!(
-        shots_processes(&root),
-        0,
-        "turning Shots off leaves nothing running"
-    );
+    turn_off(&host, &root, "shots")?;
     host.shutdown_all();
     Ok(())
 }

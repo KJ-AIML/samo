@@ -16,8 +16,8 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 use swift_common::{
-    Fallible, SLOT, build_shots, chosen, has_section, io, shots_processes, stage, version_at_least,
-    wait,
+    Fallible, SLOT, build_shots, chosen, has_section, io, shots_processes, stage, turn_off,
+    version_at_least, wait,
 };
 
 #[test]
@@ -90,16 +90,7 @@ fn shots_phase1_demo() -> Fallible<()> {
     assert!(saved.contains(r#""then":"pin""#), "{saved}");
 
     // 5. Off: the helper and its worker are gone.
-    host.set_on(SLOT, false);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while shots_processes(&root) > 0 && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(100));
-    }
-    assert_eq!(
-        shots_processes(&root),
-        0,
-        "turning Shots off leaves nothing running"
-    );
+    turn_off(&host, &root, "shots")?;
     host.shutdown_all();
 
     // 6. The same helper, its manifest without `windows`: once it opens a window, R15 stops it.
