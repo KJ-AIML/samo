@@ -41,7 +41,7 @@ pub struct BinRaise {
 /// Whether this drive's Recycle Bin can take `target_path` now, needs its limit raised, or can't take it at all.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecyclePlan {
-    /// It fits, and the bin is on.
+    /// It fits beside what the bin already holds, and the bin is on.
     Fits,
     /// Samo can make room by raising (and, if needed, turning on) this drive's bin.
     Raise(BinRaise),
@@ -152,8 +152,10 @@ fn refused_reason(facts: &BinFacts) -> Option<String> {
 
 /// R2 on Windows, before anything moves (ADR-006 R27). Windows deletes for good what its Recycle Bin can't take, so
 /// Samo cleans only on a fixed NTFS volume it can see (NTFS keeps a file's index stable, which R2's identity check
-/// needs), whose Recycle Bin is on and holds at least `bytes`. Anything Samo can't tell is a no.
-fn bin_verdict(facts: &BinFacts, bytes: u64) -> Result<(), String> {
+/// needs), whose Recycle Bin is on and holds at least `bytes` beside the `used_bytes` in it: Windows makes room by
+/// deleting the oldest items for good. Anything Samo can't tell is a no, but for a bin it couldn't list, where only
+/// the item's own size can be judged.
+fn bin_verdict(facts: &BinFacts, bytes: u64, used_bytes: Option<u64>) -> Result<(), String> {
     if let Some(why) = refused_reason(facts) {
         return Err(why);
     }
@@ -163,6 +165,11 @@ fn bin_verdict(facts: &BinFacts, bytes: u64) -> Result<(), String> {
             if bytes > max_bytes {
                 Err(format!(
                     "it is bigger than this drive's Recycle Bin holds ({max_mb} MB), so Windows would delete it for good"
+                ))
+            } else if bytes.saturating_add(used_bytes.unwrap_or(0)) > max_bytes {
+                Err(format!(
+                    "this drive's Recycle Bin is too full to take it ({} of {max_mb} MB used), so Windows would delete older items for good; empty the bin or raise its limit",
+                    used_bytes.unwrap_or(0).div_ceil(1024 * 1024)
                 ))
             } else {
                 Ok(())
@@ -207,7 +214,8 @@ fn plan_from(facts: &BinFacts, bytes: u64, used_bytes: Option<u64>) -> RecyclePl
     let turned_off = matches!(facts.nuke_on_delete, Some(value) if value != 0);
     if !turned_off
         && let Some(max_mb) = facts.max_capacity_mb
-        && bytes <= u64::from(max_mb).saturating_mul(1024 * 1024)
+        && let Some(used) = used_bytes
+        && bytes.saturating_add(used) <= u64::from(max_mb).saturating_mul(1024 * 1024)
     {
         return RecyclePlan::Fits;
     }
@@ -222,6 +230,30 @@ fn plan_from(facts: &BinFacts, bytes: u64, used_bytes: Option<u64>) -> RecyclePl
     })
 }
 
+/// The size Windows wrote down for the bin item `$R…` in the `$I…` beside it, a folder's whole contents included.
+/// Reading it takes no walk through a deleted `node_modules`. Its layout: a version (1 or 2), then the size, both 64
+/// bits, little-endian.
+fn recorded_size(info: &[u8]) -> Option<u64> {
+    let word = |at: usize| -> Option<u64> {
+        Some(u64::from_le_bytes(info.get(at..at + 8)?.try_into().ok()?))
+    };
+    matches!(word(0)?, 1 | 2).then(|| word(8)).flatten()
+}
+
+/// `$I…`, the record of the bin item `$R…`.
+fn record_of(item: &Path) -> Option<PathBuf> {
+    let name = item.file_name()?.to_str()?.strip_prefix("$R")?;
+    Some(item.with_file_name(format!("$I{name}")))
+}
+
+/// What a bin item takes: what Windows recorded, or, without a record, what Samo measures.
+fn bin_item_bytes(item: &Path) -> u64 {
+    record_of(item)
+        .and_then(|record| fs::read(record).ok())
+        .and_then(|info| recorded_size(&info))
+        .unwrap_or_else(|| compute_path_allocated_bytes(item))
+}
+
 /// What the Recycle Bin on `mount` already holds, each item once. `None` when Windows wouldn't list it, so the
 /// caller can size the bin as if it were full rather than guess low.
 fn bin_used_bytes(mount: &str) -> Option<u64> {
@@ -232,9 +264,14 @@ fn bin_used_bytes(mount: &str) -> Option<u64> {
         if !is_on(&id, mount) {
             continue;
         }
-        total = total.saturating_add(compute_path_allocated_bytes(Path::new(&item.id)));
+        total = total.saturating_add(bin_item_bytes(Path::new(&item.id)));
     }
     Some(total)
+}
+
+/// What the bin `facts` describes holds, if Samo can find out.
+fn used_bytes_of(facts: &BinFacts) -> Option<u64> {
+    facts.mount.as_deref().and_then(bin_used_bytes)
 }
 
 /// The volume GUID (`{…}`) of drive `X:`, as Windows' own `mountvol X:\ /L` names it (`\\?\Volume{…}\`). The
@@ -347,9 +384,11 @@ pub fn can_recycle(target_path: &Path) -> Result<(), String> {
     let identity =
         inspect_node_identity(&target).ok_or_else(|| format!("`{canonical}` can't be read"))?;
     validate_trash_target(&canonical, identity, Some(identity)).map_err(|e| e.to_string())?;
+    let facts = bin_facts(&canonical);
     bin_verdict(
-        &bin_facts(&canonical),
+        &facts,
         compute_path_allocated_bytes(&target),
+        used_bytes_of(&facts),
     )
 }
 
@@ -371,16 +410,10 @@ pub fn recycle_plan(
         return RecyclePlan::Refused(e.to_string());
     }
     let facts = bin_facts(&canonical);
-    let refused = refused_reason(&facts);
-    let fits = refused.is_none()
-        && !matches!(facts.nuke_on_delete, Some(value) if value != 0)
-        && facts
-            .max_capacity_mb
-            .is_some_and(|max_mb| bytes <= u64::from(max_mb).saturating_mul(1024 * 1024));
-    let used_bytes = if fits || refused.is_some() {
+    let used_bytes = if refused_reason(&facts).is_some() {
         None
     } else {
-        facts.mount.as_deref().and_then(bin_used_bytes)
+        used_bytes_of(&facts)
     };
     plan_from(&facts, bytes, used_bytes)
 }
@@ -469,7 +502,8 @@ pub fn move_to_trash(
     };
 
     let reclaimed_bytes = compute_path_allocated_bytes(&target);
-    bin_verdict(&bin_facts(&canonical), reclaimed_bytes).map_err(|why| {
+    let facts = bin_facts(&canonical);
+    bin_verdict(&facts, reclaimed_bytes, used_bytes_of(&facts)).map_err(|why| {
         SamoError::new(
             ErrorCode::ProtectedPathDenied,
             format!("Samo won't move `{canonical}`: {why}. Nothing was changed."),
@@ -639,8 +673,17 @@ mod tests {
             volume_bytes: 0,
         };
         let gb = 1024 * 1024 * 1024;
-        assert!(bin_verdict(&ok, gb).is_ok());
-        assert!(bin_verdict(&ok, 8 * gb).is_err(), "too big for the bin");
+        assert!(bin_verdict(&ok, gb, Some(0)).is_ok());
+        assert!(bin_verdict(&ok, gb, Some(5 * gb)).is_ok());
+        assert!(
+            bin_verdict(&ok, gb, Some(6 * gb)).is_err(),
+            "older items would go for good"
+        );
+        assert!(bin_verdict(&ok, gb, None).is_ok(), "couldn't be listed");
+        assert!(
+            bin_verdict(&ok, 8 * gb, None).is_err(),
+            "too big for the bin"
+        );
         let refused = [
             BinFacts {
                 nuke_on_delete: Some(1),
@@ -672,7 +715,7 @@ mod tests {
             },
         ];
         for facts in refused {
-            assert!(bin_verdict(&facts, 1024).is_err(), "{facts:?}");
+            assert!(bin_verdict(&facts, 1024, Some(0)).is_err(), "{facts:?}");
         }
     }
 
@@ -692,6 +735,13 @@ mod tests {
             volume_bytes: 0,
         };
         assert_eq!(plan_from(&ok, 4 * gb, Some(0)), RecyclePlan::Fits);
+        assert_eq!(plan_from(&ok, 4 * gb, Some(16 * gb)), RecyclePlan::Fits);
+        // It is under the limit on its own, but not beside what the bin holds.
+        let RecyclePlan::Raise(raise) = plan_from(&ok, 4 * gb, Some(20 * gb)) else {
+            return Err("expected a raise".to_string());
+        };
+        assert_eq!(raise.used_bytes, Some(20 * gb));
+        assert_eq!(raise.needed_mb, 24 * 1024 + 1_228);
         let plan = plan_from(&ok, 26 * gb, Some(10 * gb));
         let RecyclePlan::Raise(raise) = plan else {
             return Err(format!("expected a raise, got {plan:?}"));
@@ -846,6 +896,28 @@ mod tests {
         assert_eq!(needed_capacity_mb(2048 * 1024 * 1024, 0), 2150);
     }
 
+    #[test]
+    fn a_bin_items_size_is_read_from_its_record() {
+        let record = |version: u64, size: u64| {
+            let mut bytes = version.to_le_bytes().to_vec();
+            bytes.extend(size.to_le_bytes());
+            bytes.extend([0u8; 12]);
+            bytes
+        };
+        assert_eq!(
+            recorded_size(&record(2, 5_000_000_000)),
+            Some(5_000_000_000)
+        );
+        assert_eq!(recorded_size(&record(1, 7)), Some(7));
+        assert_eq!(recorded_size(&record(3, 7)), None);
+        assert_eq!(recorded_size(&[2, 0, 0]), None);
+        assert_eq!(
+            record_of(Path::new(r"C:\$Recycle.Bin\S-1-5\$RAB12CD.mp4")),
+            Some(PathBuf::from(r"C:\$Recycle.Bin\S-1-5\$IAB12CD.mp4"))
+        );
+        assert_eq!(record_of(Path::new(r"C:\x\movie.mp4")), None);
+    }
+
     /// Undo never lands on something at the original path, not even a link that points nowhere.
     #[test]
     fn restore_never_lands_on_a_link() -> Result<(), String> {
@@ -878,6 +950,11 @@ mod tests {
 
         let moved = move_to_trash(&target, id, Path::new("unused"));
         let gone = !target.exists();
+        // What Windows itself wrote about the folder now in its bin.
+        let recorded = moved.as_ref().ok().and_then(|o| {
+            let record = record_of(Path::new(&o.trashed_path))?;
+            recorded_size(&fs::read(record).ok()?)
+        });
         let restored = moved
             .as_ref()
             .map(|o| restore_from_trash(Path::new(&o.trashed_path), &target))
@@ -887,6 +964,7 @@ mod tests {
 
         assert!(matches!(restored, Ok(Ok(()))), "{restored:?}");
         assert!(gone, "the target should have left its folder");
+        assert_eq!(recorded, Some(4096), "a folder's record counts its files");
         assert!(!outcome.trashed_path.is_empty());
         assert!(outcome.reclaimed_bytes > 0);
         assert!(
