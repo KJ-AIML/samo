@@ -63,7 +63,7 @@ pub struct Thermal {
 
 /// One cheap call to `NSProcessInfo` (no sensors, no privileges), safe from any thread.
 #[cfg(target_os = "macos")]
-fn read_thermal() -> Option<Thermal> {
+pub(crate) fn read_thermal() -> Option<Thermal> {
     objc2::rc::autoreleasepool(|_| {
         let info = NSProcessInfo::processInfo();
         let heat = match info.thermalState() {
@@ -81,7 +81,7 @@ fn read_thermal() -> Option<Thermal> {
 
 /// Windows has no public thermal state an app can read, so it is never made up (R3, ADR-006 R28); the card says so.
 #[cfg(not(target_os = "macos"))]
-fn read_thermal() -> Option<Thermal> {
+pub(crate) fn read_thermal() -> Option<Thermal> {
     None
 }
 

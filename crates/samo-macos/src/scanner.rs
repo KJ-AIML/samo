@@ -112,8 +112,13 @@ fn volume_stats_for_path(root: &Path) -> (String, u64, u64, u64) {
     }
 }
 
+/// The volume holding `path` as it is now: its name, total, used and free bytes. A total of 0 means it isn't known.
+pub fn volume_space(path: &str) -> (String, u64, u64, u64) {
+    volume_stats_for_path(Path::new(path))
+}
+
 /// The disk the suggestion rules look at (`samo_domain::artifacts`).
-struct LiveDisk;
+pub struct LiveDisk;
 
 impl ProjectDisk for LiveDisk {
     fn read(&self, path: &str) -> FileRead {

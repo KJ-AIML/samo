@@ -36,6 +36,8 @@ is measured is solid, and anything you remove goes to the Trash (macOS) or Recyc
   network, disk activity, memory pressure, performance & efficiency cores, and thermal state. Point at a chart for the exact values.
 - **Space you can walk into.** A circle map of the folder, coloured by kind of file. Click a circle to go inside,
   *Up* to come back; recent folders open instantly.
+- **Your agent can ask.** Claude Code and others can read what Samo knows, if you let them
+  ([how](#let-an-agent-read-samo)). They can't delete anything through it.
 - **Build junk, found.** Every project under the folder, ranked by what Samo could clear, with the artifacts named.
 - **Processes.** Apps, not a flat list: each app's helpers are rolled up into it, with its app icon,
   applications above background processes, a search box and a bar under CPU and Memory. A fast,
@@ -145,6 +147,30 @@ A few environment variables, handy for scripts and screenshots:
 | `SAMO_START_PAGE` | `overview`, `projects`, `storage`, `processes`, `performance`, `extensions` or `settings` |
 | `SAMO_THEME` | `light` or `dark`, over what Settings says |
 | `SAMO_STYLE` | `cobalt` or `graphite`, over what Settings says |
+
+## Let an agent read Samo
+
+An agent asked to free some space usually walks your disk with `du`, then guesses what is safe. Samo already knows.
+Turn on **Settings → Agents**, press **Copy command** and run it once in a terminal. For Claude Code on a Mac it is:
+
+```sh
+claude mcp add --scope user samo -- /Applications/Samo.app/Contents/MacOS/samo-gpui mcp
+```
+
+**Copy JSON** gives the same for other agents that use the Model Context Protocol. Then ask, for example, "what can I
+clear on this Mac?" or "why is it slow?".
+
+| Tool | Answers |
+| --- | --- |
+| `what_to_clear` | The build output Samo suggests clearing, each folder checked on the disk again before it is told |
+| `disk_usage` | Free space now, and what takes the most in a folder Samo has measured |
+| `system_status` | CPU, memory and its pressure, disk, network, uptime, and heat on a Mac |
+| `top_processes` | The apps using the most CPU, memory or disk |
+| `measure_again` | Scans a folder you have already measured in Samo |
+
+It is off until you turn it on. The tools only read: none can delete, move or quit anything. Answers come from Samo's
+last scans and say how old they are, so Samo doesn't have to be open. The agent sees names of your files, projects and
+apps, and so may its provider. Turning it off stops agents at once and deletes the scans kept for them.
 
 ## Safety and privacy
 

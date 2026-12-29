@@ -10,7 +10,7 @@ pub mod process_groups;
 pub mod store;
 pub mod telemetry;
 
-pub use artifacts::{FileRead, ProjectDisk, is_artifact_dir_name};
+pub use artifacts::{FileRead, ProjectDisk, is_artifact_dir_name, still_suggested};
 pub use cleanup::{is_protected_path_on, is_protected_system_path, validate_trash_target};
 pub use disk::{
     RawDiskEntry, RawEntryKind, aggregate_scan_entries, classify_file_path, detect_project_marker,

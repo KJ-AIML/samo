@@ -2,6 +2,7 @@
 // Samo, and none can take it down when closed (ADR-006).
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod agents;
 mod app_icons;
 mod appearance;
 mod art;
@@ -682,6 +683,8 @@ struct SamoWorkspaceApp {
     store_ui: extensions_page::StoreUi,
     /// What saving your Appearance choice last said, if it failed (Settings).
     appearance_note: Option<String>,
+    /// Whether agents may read Samo, and what Settings last said about it.
+    agents_ui: settings_page::AgentsUi,
     /// What installing Samo for this user or Start at sign-in last said, on Windows (Settings).
     #[cfg(windows)]
     install_note: Option<String>,
@@ -796,6 +799,7 @@ impl SamoWorkspaceApp {
             live_hover: Default::default(),
             store_ui: extensions_page::StoreUi::new(cx),
             appearance_note: None,
+            agents_ui: settings_page::AgentsUi::load(),
             #[cfg(windows)]
             install_note: None,
         }
@@ -868,6 +872,10 @@ impl SamoWorkspaceApp {
                 Path::new(&root_path),
                 ScanConfig::default(),
             );
+            // For agents, if you let them read Samo; they do without it if it can't be written.
+            if let (Ok(snap), Some(folder)) = (&res, agents::AgentFolder::here()) {
+                let _ = folder.keep(snap);
+            }
             // The derived view is built here, off the UI thread.
             let view = res.map(|snap| Arc::new(DiskView::build(Arc::new(snap))));
             if let Ok(mut guard) = hub.shared.lock() {
@@ -1330,6 +1338,10 @@ fn main() {
     if let Some(code) = finish_update::from_args(&env::args().collect::<Vec<_>>()) {
         std::process::exit(code);
     }
+    // Started by an agent: answer it, with no window (ADR-007).
+    if let Some(code) = agents::serve_if_asked(&env::args().collect::<Vec<_>>()) {
+        std::process::exit(code);
+    }
     // Just installed for this user: wait for the Samo that installed this one to quit, so this one is the Samo.
     #[cfg(windows)]
     install::wait_after(&env::args().collect::<Vec<_>>());
@@ -1375,6 +1387,7 @@ fn main() {
             .unwrap_or_else(|_| resolve_default_root());
         SamoWorkspaceApp::spawn_scan(&hub, root, true);
         start_extensions(&hub);
+        settings_page::refresh_agent_copy();
         cx.set_global(AppState {
             hub,
             main: None,

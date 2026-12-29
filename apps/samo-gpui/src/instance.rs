@@ -77,13 +77,17 @@ mod tests {
         assert!(!first.take_show_request(), "a request is taken once");
 
         drop(first);
-        assert!(
-            matches!(
-                Instance::claim(tmp.path()).map_err(|e| e.to_string())?,
-                Claim::Claimed(_)
-            ),
-            "free again once the first Samo quits"
-        );
+        // A program another test is starting right now may hold a copy of the lock's handle for a moment.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while matches!(
+            Instance::claim(tmp.path()).map_err(|e| e.to_string())?,
+            Claim::AlreadyRunning
+        ) {
+            if std::time::Instant::now() > deadline {
+                return Err("it should be free again once the first Samo quits".into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
         Ok(())
     }
 }
